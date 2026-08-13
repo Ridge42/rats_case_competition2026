@@ -1,0 +1,793 @@
+---
+title: "Analysis of Reported Rat Problems in New York City"
+subtitle: "Rat Case Competition — 2nd Place"
+author: "Ridge Atwood"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    code-tools: true
+    theme: cosmo
+editor:
+  markdown:
+    wrap: 72
+---
+
+# Project Overview
+
+## The Problem
+
+New York City receives thousands of complaints about rodents each year.
+However, a reported rat problem does not necessarily mean that rats are
+ultimately found at the location.
+
+For this case competition, our team investigated:
+
+-   Where rat complaints are most concentrated
+-   Where reported complaints are most likely to be confirmed
+-   Which areas have the largest gap between reported and confirmed
+    cases
+-   What demographic and housing characteristics are associated with rat
+    activity
+-   How the city could use these findings to better target pest-control
+    resources
+
+Our analysis combined **311 rodent complaint data, geographic
+information, and demographic and housing data** at the NYC Council
+District level.
+
+::: callout-note
+### Competition Result
+
+Our team placed **2nd in the case competition**.
+:::
+
+# Data
+
+We used two primary datasets:
+
+1.  **NYC 311 Rodent Complaints** — individual reports of rodent
+    activity, including location, dates, and inspection outcomes.
+2.  **NYC Council District Context Data** — demographic, housing, and
+    economic characteristics for each council district.
+
+```{r}
+library(tidyverse)
+library(readxl)
+library(lubridate)
+library(sf)
+library(dbscan)
+library(data.table)
+library(geosphere)
+library(leaflet)
+library(leaflet.extras)
+library(glmnet)
+library(car)
+
+rats <- vroom::vroom("Data/311_rodent_calls.csv")
+city <- read_excel("Data/nyc_council_context.xlsx")
+
+head(rats)
+```
+
+## Defining Confirmed Rat Complaints
+
+A major challenge in the analysis was distinguishing between a reported
+rat complaint and a complaint where rodents were actually identified.
+
+The `Resolution Description` field contains information about the
+outcome of an inspection. We classified complaints as confirmed when the
+resolution indicated that rodents or related violations were identified.
+
+We also separately identified cases where inspectors could not access
+the property or where dangerous conditions prevented inspection.
+
+```{r}
+rats <- rats %>%
+  mutate(
+    rat_confirmed = if_else(
+      str_detect(
+        `Resolution Description`,
+        regex(
+          "rodent|violations were identified|found violations",
+          ignore_case = TRUE
+        )
+      ),
+      1L,
+      0L
+    ),
+    
+    dangerous = if_else(
+      str_detect(
+        `Resolution Description`,
+        regex(
+          "dangerous conditions|unsafe for inspectors",
+          ignore_case = TRUE
+        )
+      ),
+      1L,
+      0L
+    ),
+    
+    could_not_access = if_else(
+      str_detect(
+        `Resolution Description`,
+        regex(
+          "could not access site|help the inspector access",
+          ignore_case = TRUE
+        )
+      ),
+      1L,
+      0L
+    )
+  )
+```
+
+## Identifying Nearby Inconsistent Reports
+
+### Motivation
+
+One of the questions we wanted to investigate was whether some areas had
+a large number of complaints that were reported but not confirmed.
+
+Rather than simply treating every unconfirmed complaint as noise, we
+looked for groups of complaints occurring close together in both space
+and time where some reports were confirmed and others were not.
+
+This allowed us to identify areas where the reported level of rat
+activity differed substantially from inspection outcomes.
+
+### Preparing the Data
+
+We first cleaned the geographic and date variables and removed
+observations without valid coordinates or creation dates.
+
+```{r}
+df <- rats %>%
+  mutate(
+    Created_Date = mdy_hms(`Created Date`),
+    Closed_Date = mdy_hms(`Closed Date`),
+    Latitude = as.numeric(Latitude),
+    Longitude = as.numeric(Longitude)
+  ) %>%
+  filter(
+    !is.na(Latitude),
+    !is.na(Longitude),
+    !is.na(Created_Date)
+  )
+```
+
+### Spatial and Temporal Clustering
+
+We used DBSCAN clustering to identify groups of complaints occurring
+near one another geographically and within a short period of time.
+
+The spatial threshold was approximately 50 meters, while the temporal
+threshold was approximately one hour.
+
+```{r}
+time_scaled <- as.numeric(df$Created_Date) / (24 * 60 * 60)
+
+features <- cbind(
+  df$Longitude,
+  df$Latitude,
+  time_scaled
+)
+
+eps_space <- 0.00045
+eps_time <- 1 / 24
+
+features_scaled <- features
+features_scaled[, 3] <-
+  features_scaled[, 3] * (eps_space / eps_time)
+
+clusters <- dbscan(
+  features_scaled,
+  eps = eps_space,
+  minPts = 2
+)
+
+df$cluster <- clusters$cluster
+```
+
+### Identifying Inconsistent Clusters
+
+Within each cluster, we compared confirmed and unconfirmed complaints.
+
+A cluster was considered inconsistent when it contained at least one
+confirmed and one unconfirmed complaint occurring within approximately
+50 meters and one hour of each other.
+
+```{r}
+check_inconsistent <- function(
+  dt,
+  max_dist = 50,
+  max_time = 3600
+) {
+  
+  confirmed <- dt[rat_confirmed == 1]
+  unconfirmed <- dt[rat_confirmed == 0]
+  
+  if (
+    nrow(confirmed) == 0 ||
+    nrow(unconfirmed) == 0
+  ) {
+    return(FALSE)
+  }
+  
+  distance_matrix <- distm(
+    confirmed[, .(Longitude, Latitude)],
+    unconfirmed[, .(Longitude, Latitude)],
+    fun = distHaversine
+  )
+  
+  time_matrix <- abs(
+    outer(
+      as.numeric(confirmed$Created_Date),
+      as.numeric(unconfirmed$Created_Date),
+      "-"
+    )
+  )
+  
+  any(
+    distance_matrix <= max_dist &
+    time_matrix <= max_time
+  )
+}
+
+setDT(df)
+
+cluster_summary <- df[
+  ,
+  .(
+    Num_Reports = .N,
+    Num_Confirmed = sum(rat_confirmed == 1),
+    Num_Unconfirmed = sum(rat_confirmed == 0),
+    Inconsistent = check_inconsistent(.SD)
+  ),
+  by = cluster
+] %>%
+  filter(cluster != 0)
+
+inconsistent_clusters <- cluster_summary %>%
+  filter(Inconsistent)
+
+df_flagged <- df %>%
+  mutate(
+    inconsistent_cluster =
+      cluster %in% inconsistent_clusters$cluster
+  )
+```
+
+## District-Level Analysis
+
+We aggregated the complaint data by NYC Council District to compare
+reported and confirmed rat activity across the city.
+
+```{r}
+rat_complaints <- df_flagged %>%
+  group_by(`Council District`) %>%
+  summarize(
+    num_complaints = n(),
+    num_confirmed = sum(
+      rat_confirmed,
+      na.rm = TRUE
+    ),
+    num_inconsistent_reports = sum(
+      inconsistent_cluster,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `Council District` =
+      as.double(`Council District`)
+  )
+
+rat_data <- rat_complaints %>%
+  left_join(
+    city,
+    by = c(
+      "Council District" =
+        "council_district_id"
+    )
+  )
+```
+
+### Measuring Complaint and Confirmation Rates
+
+Because council districts have different populations, raw complaint
+counts alone do not provide a fair comparison.
+
+We therefore calculated rates per 1,000 residents.
+
+We also calculated a discrepancy measure representing the relative
+difference between reported and confirmed rat activity.
+
+```{r}
+rat_data <- rat_data %>%
+  mutate(
+    complaint_rate =
+      (num_complaints / population) * 1000,
+    
+    confirmed_rate =
+      (num_confirmed / population) * 1000,
+    
+    inconsistency_rate =
+      num_inconsistent_reports /
+      num_complaints,
+    
+    discrepancy =
+      (complaint_rate - confirmed_rate) /
+      complaint_rate
+  )
+```
+
+## Geographic Analysis
+
+Geographic analysis allowed us to identify where rat complaints and
+confirmed cases were concentrated.
+
+We used NYC Council District boundaries to visualize differences between
+districts.
+
+```{r}
+council_sf <- st_read(
+  "Data/City_Council_Districts_20260330.geojson"
+)
+
+council_sf <- council_sf %>%
+  mutate(
+    coundist = as.double(coundist)
+  ) %>%
+  left_join(
+    rat_data,
+    by = c("coundist" = "Council District")
+  )
+```
+
+## Complaint Rate
+
+The following map shows the rate of reported rat complaints per 1,000
+residents.
+
+```{r}
+centroids <- st_centroid(council_sf) %>%
+  st_coordinates() %>%
+  as.data.frame() %>%
+  bind_cols(
+    council_sf %>%
+      st_drop_geometry() %>%
+      select(coundist)
+  )
+
+pal_complaints <- colorNumeric(
+  "YlOrRd",
+  domain = council_sf$complaint_rate
+)
+
+leaflet(council_sf) %>%
+  addProviderTiles("CartoDB.Positron") %>%
+  addPolygons(
+    fillColor = ~pal_complaints(complaint_rate),
+    weight = 2,
+    color = "white",
+    fillOpacity = 0.7,
+    label = ~paste0(
+      "District: ",
+      coundist,
+      "<br>Complaint Rate: ",
+      round(complaint_rate, 2)
+    )
+  ) %>%
+  addLabelOnlyMarkers(
+    lng = ~X,
+    lat = ~Y,
+    label = ~as.character(coundist),
+    labelOptions = labelOptions(
+      noHide = TRUE,
+      direction = "center",
+      textOnly = TRUE
+    ),
+    data = centroids
+  ) %>%
+  addLegend(
+    pal = pal_complaints,
+    values = ~complaint_rate,
+    title = "Complaints per 1,000"
+  )
+```
+
+### Confirmed Rat Rate
+
+The next map shows the rate of complaints that resulted in confirmed
+rodent activity.
+
+```{r}
+pal_confirmed <- colorNumeric(
+  "YlOrRd",
+  domain = council_sf$confirmed_rate
+)
+
+leaflet(council_sf) %>%
+  addProviderTiles("CartoDB.Positron") %>%
+  addPolygons(
+    fillColor = ~pal_confirmed(confirmed_rate),
+    weight = 2,
+    color = "white",
+    fillOpacity = 0.7,
+    label = ~paste0(
+      "District: ",
+      coundist,
+      "<br>Confirmed Rate: ",
+      round(confirmed_rate, 2)
+    )
+  ) %>%
+  addLabelOnlyMarkers(
+    lng = ~X,
+    lat = ~Y,
+    label = ~as.character(coundist),
+    labelOptions = labelOptions(
+      noHide = TRUE,
+      direction = "center",
+      textOnly = TRUE
+    ),
+    data = centroids
+  ) %>%
+  addLegend(
+    pal = pal_confirmed,
+    values = ~confirmed_rate,
+    title = "Confirmed Cases per 1,000"
+  )
+```
+
+### Complaint Discrepancies
+
+Finally, we examined districts where reported complaints differed
+substantially from confirmed cases.
+
+```{r}
+heat_points <- df_flagged %>%
+  filter(inconsistent_cluster)
+
+pal_inconsistency <- colorNumeric(
+  "YlOrRd",
+  domain = council_sf$inconsistency_rate
+)
+
+leaflet(council_sf) %>%
+  addProviderTiles("CartoDB.Positron") %>%
+  addPolygons(
+    fillColor = ~pal_inconsistency(
+      inconsistency_rate
+    ),
+    weight = 2,
+    color = "white",
+    fillOpacity = 0.7,
+    label = ~paste0(
+      "District: ",
+      coundist,
+      "<br>Inconsistency Rate: ",
+      round(inconsistency_rate, 2)
+    )
+  ) %>%
+  addHeatmap(
+    data = heat_points,
+    lng = ~Longitude,
+    lat = ~Latitude,
+    intensity = ~1,
+    blur = 20,
+    max = 0.1,
+    radius = 15
+  ) %>%
+  addLabelOnlyMarkers(
+    data = centroids,
+    lng = ~X,
+    lat = ~Y,
+    label = ~as.character(coundist),
+    labelOptions = labelOptions(
+      noHide = TRUE,
+      direction = "center",
+      textOnly = TRUE
+    )
+  ) %>%
+  addLegend(
+    pal = pal_inconsistency,
+    values = ~inconsistency_rate,
+    title = "Inconsistency Rate"
+  )
+```
+
+## Exploring Factors Associated With Rat Activity
+
+After identifying geographic patterns, we investigated whether
+demographic, housing, and economic characteristics were associated with
+confirmed rat activity.
+
+### Exploratory Relationships
+
+We first examined the relationship between complaint rates, confirmed
+rates, and discrepancy.
+
+```{r}
+ggplot(
+  rat_data,
+  aes(
+    x = complaint_rate,
+    y = discrepancy
+  )
+) +
+  geom_point() +
+  geom_smooth(
+    method = "lm",
+    se = TRUE
+  ) +
+  labs(
+    x = "Complaint Rate per 1,000",
+    y = "Discrepancy",
+    title =
+      "Relationship Between Complaint Rate and Discrepancy"
+  )
+```
+
+```{r}
+ggplot(
+  rat_data,
+  aes(
+    x = confirmed_rate,
+    y = discrepancy
+  )
+) +
+  geom_point() +
+  geom_smooth(
+    method = "lm",
+    se = TRUE
+  ) +
+  labs(
+    x = "Confirmed Rate per 1,000",
+    y = "Discrepancy",
+    title =
+      "Relationship Between Confirmed Rate and Discrepancy"
+  )
+```
+
+### Correlation Analysis
+
+We examined correlations between confirmed rat activity and the
+available demographic, housing, and economic variables.
+
+```{r}
+cor_matrix <- cor(
+  rat_data %>%
+    select(where(is.numeric)),
+  use = "pairwise.complete.obs"
+)
+
+cor_df <- tibble(
+  variable = rownames(cor_matrix),
+  correlation =
+    cor_matrix[, "confirmed_rate"]
+) %>%
+  filter(
+    variable != "confirmed_rate"
+  ) %>%
+  arrange(
+    desc(correlation)
+  )
+
+cor_df %>%
+  mutate(
+    correlation =
+      round(correlation, 3)
+  )
+```
+
+## Predictive Modeling
+
+We used regularized regression to explore which district characteristics
+were most useful for explaining differences in confirmed rat rates.
+
+### LASSO Regression
+
+LASSO regression was used as a feature-selection approach because the
+district-level dataset contains a relatively large number of potentially
+correlated demographic and housing variables.
+
+```{r}
+analysis_rats <- rat_data %>%
+  select(
+    -num_confirmed,
+    -complaint_rate,
+    -num_complaints,
+    -`Council District`,
+    -population,
+    -discrepancy,
+    -council_district_name,
+    -pct_white_nh,
+    -pct_black_nh,
+    -pct_asian_nh,
+    -pct_hispanic_any_race
+  ) %>%
+  na.omit()
+
+model_frame <- model.frame(
+  confirmed_rate ~ .,
+  data = analysis_rats
+)
+
+x <- model.matrix(
+  confirmed_rate ~ .,
+  data = model_frame
+)[, -1]
+
+y <- model.response(
+  model_frame
+)
+
+set.seed(123)
+
+cv_lasso <- cv.glmnet(
+  x,
+  y,
+  alpha = 1,
+  family = "gaussian"
+)
+
+coef(
+  cv_lasso,
+  s = "lambda.1se"
+)
+```
+
+### Multiple Linear Regression
+
+We also fit a multiple linear regression model using selected
+demographic and housing variables.
+
+```{r}
+model <- lm(
+  confirmed_rate ~
+    per_capita_income +
+    pct_households_cash_public_assistance +
+    pct_households_ssi +
+    pct_vacant_housing_units +
+    pct_renter_occupied_among_occupied_units +
+    median_gross_rent +
+    median_home_value +
+    pct_households_broadband,
+  data = analysis_rats
+)
+
+summary(model)
+```
+
+### Checking Model Assumptions
+
+We examined residuals and variance inflation factors to evaluate the
+assumptions of the regression model.
+
+```{r}
+avPlots(model)
+
+residuals <- model$residuals
+
+hist(
+  residuals,
+  breaks = 15,
+  main = "Distribution of Model Residuals",
+  xlab = "Residual"
+)
+
+plot(
+  model$fitted.values,
+  residuals,
+  xlab = "Fitted Values",
+  ylab = "Residuals",
+  main = "Residuals vs. Fitted Values"
+)
+
+abline(h = 0)
+
+vif(model)
+```
+
+## Key Findings
+
+Our analysis revealed several important patterns in New York City's rat
+complaints.
+
+### 1. Reported Complaints and Confirmed Cases Were Not Distributed Equally
+
+Some districts had substantially higher complaint rates than others,
+while the rate of confirmed cases showed a different geographic pattern.
+
+This distinction is important because high reporting does not
+necessarily imply high confirmed rat activity.
+
+### 2. Housing Characteristics Appeared Important
+
+Variables related to housing characteristics, including:
+
+Rental occupancy Housing vacancy Rent levels Household economic
+conditions
+
+showed relationships with rat complaint and confirmation rates.
+
+These findings suggest that housing conditions and neighborhood
+characteristics may play an important role in understanding where rodent
+problems are concentrated.
+
+### 3. Some Areas Had Large Reporting Discrepancies
+
+By examining complaints that occurred close together in both location
+and time, we identified areas where reported complaints and confirmed
+outcomes differed substantially.
+
+These areas may warrant additional investigation rather than simply
+assuming that the highest complaint counts represent the highest levels
+of actual rat activity.
+
+## Recommendations
+
+Based on our analysis, we proposed several ways New York City could use
+its data more effectively.
+
+### 1. Data-Driven Pest Control
+
+Use complaint and inspection data to identify geographic hotspots and
+prioritize pest-control resources.
+
+Rather than allocating resources solely according to the number of
+complaints, the city could consider complaint rates, confirmation rates,
+housing characteristics, and repeated reports.
+
+### 2. Target High-Risk Housing Areas
+
+Areas with characteristics associated with higher confirmed rat activity
+could receive additional inspection and prevention resources.
+
+### 3. Monitor Vacant Properties
+
+Vacant properties and underutilized areas may provide opportunities for
+rodent populations to grow without regular human activity.
+
+Regular inspection of high-risk vacant properties could help identify
+problems before they become larger neighborhood issues.
+
+### 4. Improve Reporting and Inspection Data
+
+The difference between reported complaints and confirmed cases
+highlights the importance of understanding what happens after a
+complaint is submitted.
+
+Improving the consistency and detail of inspection outcomes could make
+future analyses more useful for allocating city resources.
+
+### 5. Create Dedicated Pest-Control Coordination
+
+We proposed establishing dedicated officials or teams responsible for
+coordinating pest-control efforts across departments and neighborhoods.
+
+This could help ensure that data collected through 311 reports
+translates into targeted action.
+
+## Conclusion
+
+Our analysis demonstrates how combining 311 complaint data, geographic
+analysis, and demographic information can provide a more complete
+picture of New York City's rodent problem.
+
+Rather than simply asking "Where are the most rat complaints?", we
+investigated a broader question:
+
+Where are rat problems most likely to be real, and what characteristics
+help explain those patterns?
+
+The analysis suggests that reported complaints, confirmed cases, and
+neighborhood characteristics tell different parts of the story.
+Combining these perspectives can help city officials better identify
+areas that need attention and allocate limited pest-control resources
+more effectively.
+
+Our team ultimately placed 2nd in the case competition.
